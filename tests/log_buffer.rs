@@ -75,3 +75,60 @@ fn lines() {
     assert_eq!(buffer.extract_lines().collect::<Vec<_>>(),
                vec!["2,fuga", "3,piyo"]);
 }
+
+#[test]
+fn bulk_write_parity_with_byte_ring() {
+    fn ref_write(buf: &mut [u8], pos: &mut usize, s: &str) {
+        for &b in s.as_bytes() {
+            buf[*pos] = b;
+            *pos = (*pos + 1) % buf.len();
+        }
+    }
+
+    for cap in 1usize..=25 {
+        for start in 0..cap {
+            for msg_len in [0, 1, 2, cap.saturating_sub(1), cap, cap + 1, cap * 2 + 3].iter().cloned() {
+                let mut lb = LogBuffer::new(vec![0u8; cap]);
+                let mut ref_buf = vec![0xffu8; cap];
+                let mut ref_pos = 0usize;
+
+                let prefix: String = (0..start).map(|i| (b'A' + (i % 26) as u8) as char).collect();
+                lb.write_str(&prefix).unwrap();
+                ref_write(&mut ref_buf, &mut ref_pos, &prefix);
+
+                let msg: String = (0..msg_len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+                lb.write_str(&msg).unwrap();
+                ref_write(&mut ref_buf, &mut ref_pos, &msg);
+
+                // Write a second small chunk to verify post-write cursor position matches too.
+                let suffix = "Z";
+                lb.write_str(suffix).unwrap();
+                ref_write(&mut ref_buf, &mut ref_pos, suffix);
+
+                ref_buf.rotate_left(ref_pos);
+                let expected = match ref_buf.iter().position(|&b| b != 0xff) {
+                    Some(i) => std::str::from_utf8(&ref_buf[i..]).unwrap(),
+                    None => "",
+                };
+                assert_eq!(lb.extract(), expected, "cap={} start={} msg_len={}", cap, start, msg_len);
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_write_and_trailing_newline() {
+    let mut empty_buf = LogBuffer::new([0u8; 0]);
+    assert!(empty_buf.is_empty());
+    empty_buf.write_str("").unwrap();
+    assert_eq!(empty_buf.extract(), "");
+    assert_eq!(empty_buf.extract_lines().collect::<Vec<_>>(), Vec::<&str>::new());
+
+    let mut lb = LogBuffer::new([0u8; 4]);
+    write!(lb, "abc\n").unwrap();
+    assert_eq!(lb.extract_lines().collect::<Vec<_>>(), Vec::<&str>::new());
+
+    let mut lb2 = LogBuffer::new([0u8; 1]);
+    write!(lb2, "\n").unwrap();
+    assert_eq!(lb2.extract_lines().collect::<Vec<_>>(), Vec::<&str>::new());
+}

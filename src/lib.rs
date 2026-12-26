@@ -112,19 +112,14 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> LogBuffer<T> {
 
         // Skip any non-leading UTF-8 code units at the start.
         fn is_utf8_leader(byte: u8) -> bool {
-            byte & 0b10000000 == 0b00000000 ||
-            byte & 0b11100000 == 0b11000000 ||
-            byte & 0b11110000 == 0b11100000 ||
-            byte & 0b11111000 == 0b11110000
+            (byte as i8) >= -0x40 && byte < 0xf8
         }
 
-        let buffer = self.buffer.as_mut();
-        for i in 0..buffer.len() {
-            if is_utf8_leader(buffer[i]) {
-                return core::str::from_utf8(&buffer[i..]).unwrap()
-            }
+        let buffer = self.buffer.as_ref();
+        match buffer.iter().position(|&b| is_utf8_leader(b)) {
+            Some(i) => core::str::from_utf8(&buffer[i..]).unwrap(),
+            None => ""
         }
-        return ""
     }
 
     /// Extracts the contents of the ring buffer as an iterator over its lines,
@@ -140,14 +135,12 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> LogBuffer<T> {
     pub fn extract_lines(&mut self) -> core::str::Lines {
         self.rotate();
 
-        let buffer = self.buffer.as_mut();
-        for i in 0..buffer.len() {
-            if i > 0 && buffer[i - 1] == b'\n' {
-                let slice = core::str::from_utf8(&buffer[i..]).unwrap();
-                return slice.lines()
-            }
+        let buffer = self.buffer.as_ref();
+        let search_len = buffer.len().saturating_sub(1);
+        match buffer[..search_len].iter().position(|&b| b == b'\n') {
+            Some(pos) => core::str::from_utf8(&buffer[pos + 1..]).unwrap().lines(),
+            None => "".lines()
         }
-        return "".lines()
     }
 }
 
@@ -156,9 +149,36 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> core::fmt::Write for LogBuffer<T> {
     ///
     /// This function takes O(n) time where n is length of `s`.
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        for &b in s.as_bytes() {
-            self.buffer.as_mut()[self.position] = b;
-            self.position = (self.position + 1) % self.buffer.as_mut().len()
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
+            return Ok(())
+        }
+
+        let buffer = self.buffer.as_mut();
+        let len = buffer.len();
+
+        let (src, pos) = if bytes.len() >= len {
+            let rem = bytes.len() % len;
+            let next = if rem < len - self.position {
+                self.position + rem
+            } else {
+                rem - (len - self.position)
+            };
+            (&bytes[bytes.len() - len..], next)
+        } else {
+            (bytes, self.position)
+        };
+
+        let tail = len - pos;
+        if src.len() <= tail {
+            buffer[pos..pos + src.len()].copy_from_slice(src);
+            let next = pos + src.len();
+            self.position = if next == len { 0 } else { next };
+        } else {
+            buffer[pos..].copy_from_slice(&src[..tail]);
+            let head = src.len() - tail;
+            buffer[..head].copy_from_slice(&src[tail..]);
+            self.position = head;
         }
         Ok(())
     }
